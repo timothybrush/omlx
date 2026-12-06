@@ -33,6 +33,7 @@ from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
 from omlx.patches.module_cache import stacked_weights
+from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
@@ -51,6 +52,7 @@ from ..qwen3_5.language import (
 from ..qwen3_5 import language as q35_language
 from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
+from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
     _portable_indexer_head_scores,
     batched_causal_block_selection,
@@ -2683,6 +2685,26 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             q_proj_output, keys, values, cache, position_ids, None, None
         )
 
+        output = batched_rows_attention(
+            index_queries,
+            pooled,
+            queries,
+            keys,
+            values,
+            paddings,
+            cache.index_offset,
+            compress_ratio=ratio,
+            block_topk=indexer.block_topk,
+            scale=self.scale,
+        )
+        if output is not None:
+            output = output.reshape(batch, length, -1) * mx.sigmoid(gate)
+            return (
+                _target_verify_linear(self.o_proj, output)
+                if target_verify
+                else self.o_proj(output)
+            )
+
         # Each query sees its row's tokens up to itself.
         width = cache.index_offset
         visible = mx.array(
@@ -3203,6 +3225,13 @@ class Qwen4ExpGatedResidual(nn.Module):
                 fused = hc_fused.fused_forward(self, hyper_input, write)
             elif not target_verify and hc_fused.prefill_compatible(self, hyper_input):
                 fused = hc_fused.prefill_forward(self, hyper_input, write)
+            elif (
+                target_verify
+                and is_verify_armed()
+                and hc_fused.write_enabled()
+                and hc_fused.prefill_compatible(self, hyper_input)
+            ):
+                fused = hc_fused.verify_forward(self, hyper_input, write)
             elif hc_fused.write_enabled() and hc_fused.dense_compatible(
                 self, hyper_input
             ):
@@ -3220,6 +3249,14 @@ class Qwen4ExpGatedResidual(nn.Module):
                 return fused
         if not target_verify and hc_fused.prefill_compatible(self, hyper_input):
             fused = hc_fused.prefill_forward(self, hyper_input)
+            if fused is not None:
+                return fused
+        if (
+            target_verify
+            and is_verify_armed()
+            and hc_fused.prefill_compatible(self, hyper_input)
+        ):
+            fused = hc_fused.verify_forward(self, hyper_input)
             if fused is not None:
                 return fused
         if hc_fused.dense_compatible(self, hyper_input):
