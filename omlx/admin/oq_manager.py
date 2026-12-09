@@ -94,6 +94,7 @@ class QuantTask:
     mtp_assistant_model_path: str = ""
     preserve_ngram_table: bool = False
     hadamard: bool = False
+    search_helpers: tuple[str, ...] = ()
     trust_remote_code: bool = False
 
     @property
@@ -337,6 +338,7 @@ class OQManager:
         mtp_assistant_model_path: str = "",
         preserve_ngram_table: bool = False,
         hadamard: bool = False,
+        search_helpers: tuple[str, ...] = (),
         trust_remote_code: bool = False,
     ) -> QuantTask:
         """Start a quantization job.
@@ -354,6 +356,8 @@ class OQManager:
             preserve_ngram_table: Keep DeepSeek V4.1 Engram tables in their
                 original FP8 storage, or a Qwen4 checkpoint's n-gram PLE
                 table at checkpoint precision, instead of quantizing them.
+            search_helpers: Node ids of paired CUDA helpers that share the oQh
+                trellis search.
 
         Returns:
             The created QuantTask.
@@ -517,6 +521,7 @@ class OQManager:
             mtp_assistant_model_path=mtp_assistant_model_path,
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
+            search_helpers=search_helpers,
             trust_remote_code=trust_remote_code,
         )
         self._tasks[task_id] = task
@@ -700,6 +705,7 @@ class OQManager:
                     imatrix_seq_length=task.imatrix_seq_length,
                     preserve_ngram_table=task.preserve_ngram_table,
                     hadamard=task.hadamard,
+                    search_helpers=task.search_helpers,
                 )
 
                 if task_id in self._cancelled:
@@ -822,6 +828,9 @@ class OQManager:
             "oqh": "Writing oQh tensors...",
             "saving": "Saving quantized model...",
         }
+        if phase.startswith("oqh|"):
+            _, pct, eta = phase.split("|")
+            return f"Writing oQh tensors: {pct}% ({eta} remaining)"
         # Handle progress: "quantizing_eta|792|879|0:02"
         if phase.startswith("quantizing_eta|"):
             parts = phase.split("|")

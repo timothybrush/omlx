@@ -653,13 +653,15 @@
             oqDtype: 'bfloat16',
             oqSensitivityModelPath: '',
             oqPreserveMtp: false,
+            _oqMtpDefaultSource: '',
             oqPreserveNgram: false,
             oqMtpAssistantPath: '',
-            oqEnhanced: false,
-            oqHadamard: false,
+            oqPrecision: 'oqe',
             oqeReuseImatrixCache: true,
             oqeImatrixCachePath: '',
             oqeStrictImatrix: false,
+            oqSearchHelpers: [],
+            oqSearchHelperIds: [],
 
             // oQ Uploader state
             uploadHfUsername: '',
@@ -920,6 +922,12 @@
                         this.startStatsRefresh();
                     }
                 });
+
+                setInterval(() => {
+                    if (!document.hidden && !this.oqStarting && this.oqSearchHelpersShown()) {
+                        this.oqLoadSearchHelpers();
+                    }
+                }, 15000);
             },
 
             async handleMainTabChange(value) {
@@ -3391,7 +3399,9 @@
 
             prefillHelperTakeoverText(device) {
                 if (!device?.lending) return '';
-                return window.t('modal.model_settings.prefill_helper_takes_over')
+                return window.t(device.searching
+                    ? 'modal.model_settings.prefill_helper_waits_for_search'
+                    : 'modal.model_settings.prefill_helper_takes_over')
                     .replaceAll('{name}', device.name || '')
                     .replaceAll('{host}', device.lending.host || '?')
                     .replaceAll('{model}', device.lending.model || '?');
@@ -8635,13 +8645,14 @@
                         ...this.oqOutputOptions(),
                         sensitivity_model_path: this.oqSensitivityModelPath,
                     };
-                    if (this.oqEnhanced) {
+                    if (this.oqPrecision !== 'oq') {
                         payload.enhanced = true;
-                        payload.hadamard = this.oqHadamardActive();
+                        payload.hadamard = this.oqPrecision === 'oqh';
                         payload.imatrix_reuse_cache = this.oqeReuseImatrixCache;
                         payload.imatrix_cache_path = this.oqeImatrixCachePath.trim();
                         payload.imatrix_strict = this.oqeStrictImatrix;
                     }
+                    if (this.oqPrecision === 'oqh') payload.search_helpers = this.oqSearchHelperIds;
                     const response = await fetch('/admin/api/oq/start', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
@@ -8806,7 +8817,7 @@
             },
 
             oqLevelLabel(level) {
-                return `oQ${level}${this.oqHadamardActive() ? 'h' : (this.oqEnhanced ? 'e' : '')}`;
+                return `oQ${level}${{oq: '', oqe: 'e', oqh: 'h'}[this.oqPrecision]}`;
             },
 
             oqSelectedModelSupportsOqh() {
@@ -8815,8 +8826,26 @@
                 return model.oqh_max_level == null || this.oqLevel < model.oqh_max_level;
             },
 
-            oqHadamardActive() {
-                return this.oqEnhanced && this.oqHadamard && this.oqSelectedModelSupportsOqh();
+            oqApplyPrecisionSupport() {
+                if (this.oqPrecision === 'oqh' && !this.oqSelectedModelSupportsOqh()) this.oqPrecision = 'oqe';
+            },
+
+            oqSearchHelpersShown() {
+                return this.mainTab === 'models' && this.modelsTab === 'quantizer'
+                    && this.oqPrecision === 'oqh';
+            },
+
+            async oqLoadSearchHelpers() {
+                try {
+                    const response = await fetch('/admin/api/oq/search-helpers');
+                    if (!response.ok) return;
+                    const helpers = (await response.json()).helpers;
+                    this.oqSearchHelpers = helpers;
+                    this.oqSearchHelperIds = this.oqSearchHelperIds.filter(id =>
+                        helpers.some(h => h.node_id === id && h.available));
+                } catch (err) {
+                    console.error('Failed to load oQh search helpers:', err);
+                }
             },
 
             oqSelectedModelIsVLM() {
@@ -8827,6 +8856,12 @@
             oqSelectedModelHasMtp() {
                 const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
                 return model?.has_mtp_heads || false;
+            },
+
+            oqApplyMtpDefault() {
+                if (this._oqMtpDefaultSource === this.oqSelectedModelPath) return;
+                this._oqMtpDefaultSource = this.oqSelectedModelPath;
+                this.oqPreserveMtp = this.oqSelectedModelHasMtp();
             },
 
             oqSelectedModelHasBundledDspark() {

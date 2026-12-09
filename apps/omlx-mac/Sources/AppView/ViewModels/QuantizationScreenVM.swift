@@ -1,5 +1,9 @@
 import SwiftUI
 
+enum OQPrecision: Hashable {
+    case oq, oqe, oqh
+}
+
 @MainActor
 @Observable
 final class QuantizationScreenVM {
@@ -11,11 +15,11 @@ final class QuantizationScreenVM {
     var preserveMtp: Bool = false
     var preserveNgram: Bool = false
     var dtype: String = "bfloat16"
-    var enhanced: Bool = false
-    var hadamard: Bool = false
+    var precision: OQPrecision = .oqe
     var imatrixReuseCache: Bool = true
     var imatrixCachePath: String = ""
     var imatrixStrict: Bool = false
+    var searchHelperIds: [String] = []
     var advancedOpen: Bool = false
 
     // Server state
@@ -24,6 +28,7 @@ final class QuantizationScreenVM {
     private(set) var modelsLoaded: Bool = false
     private(set) var tasks: [OQTaskDTO] = []
     private(set) var estimate: OQEstimateResponse?
+    private(set) var searchHelpers: [OQSearchHelper] = []
 
     var uploadTasks: [HFUploadTaskDTO] = []
     var uploadTarget: OQTaskDTO?
@@ -77,14 +82,17 @@ final class QuantizationScreenVM {
         return model.oqhMaxLevel.map { oqLevel < $0 } ?? true
     }
 
-    /// oQh rides on the oQe calibration, so it applies only with oQe on.
-    var hadamardActive: Bool {
-        enhanced && hadamard && selectedSupportsOqh
+    func applyPrecisionSupport() {
+        if precision == .oqh && !selectedSupportsOqh { precision = .oqe }
     }
 
     /// Output-name suffix of the selected variant, as `resolve_output_name` adds it.
     var variantSuffix: String {
-        hadamardActive ? "h" : (enhanced ? "e" : "")
+        switch precision {
+        case .oq: ""
+        case .oqe: "e"
+        case .oqh: "h"
+        }
     }
 
     var selectedHasMTP: Bool {
@@ -168,6 +176,14 @@ final class QuantizationScreenVM {
             self.lastError = String(localized: "quant.error.load_models",
                                     defaultValue: "Failed to load models: \(error)",
                                     comment: "Banner error message when listing OQ models fails. Placeholder is the underlying error")
+        }
+    }
+
+    func loadSearchHelpers(client: OMLXClient) async {
+        guard let resp = try? await client.listOQSearchHelpers() else { return }
+        searchHelpers = resp.helpers
+        searchHelperIds.removeAll { id in
+            !resp.helpers.contains { $0.nodeId == id && $0.available }
         }
     }
 
@@ -298,11 +314,12 @@ final class QuantizationScreenVM {
             dtype: dtype,
             preserveMtp: selectedHasMTP && preserveMtp,
             preserveNgramTable: selectedHasEngram && preserveNgram,
-            enhanced: enhanced,
-            hadamard: hadamardActive,
+            enhanced: precision != .oq,
+            hadamard: precision == .oqh,
             imatrixCachePath: imatrixCachePath.trimmingCharacters(in: .whitespacesAndNewlines),
             imatrixReuseCache: imatrixReuseCache,
-            imatrixStrict: imatrixStrict
+            imatrixStrict: imatrixStrict,
+            searchHelpers: precision == .oqh ? searchHelperIds : nil
         )
         let displayName = models.first(where: { $0.path == selectedModelPath })?.name
             ?? selectedModelPath
