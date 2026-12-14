@@ -1415,7 +1415,7 @@ _QWEN_VISION_MODELS = {
 } | QWEN4_EXP_MODEL_TYPES
 
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
-_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next"}
+_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next", "bailing_moe_v3_vl"}
 
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
@@ -2264,6 +2264,10 @@ class VLMBatchedEngine(BaseEngine):
                     )
                     apply_loopcd(loaded[0], self._model_settings)
                     return loaded
+                if model_type == "bailing_moe_v3_vl":
+                    from ..patches.bailing_moe_v3_vl import vlm as ling_vl
+
+                    return ling_vl.load(self._model_name)
                 if model_type == "muse_spark":
                     return muse_spark_model.load(
                         self._model_name,
@@ -2590,6 +2594,25 @@ class VLMBatchedEngine(BaseEngine):
                             self._model_settings,
                             "qwen35_ane_prefill_cpu_shared_resource",
                             True,
+                        ),
+                        causal_pipeline=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_causal_pipeline",
+                                False,
+                            )
+                        ),
+                        attn_mlp_fraction=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_attn_mlp_fraction",
+                            None,
+                        ),
+                        attn_q_gate=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_attn_q_gate",
+                                False,
+                            )
                         ),
                         install_dispatch=False,
                         packed_projections=qwen35_packed_linear.enabled(
@@ -2960,6 +2983,10 @@ class VLMBatchedEngine(BaseEngine):
                     configure_qwen35_ane_prefill_scheduler(
                         scheduler,
                         requested_ane_sequence_length,
+                        causal_pipeline=getattr(
+                            self._vlm_model, "_omlx_ane_causal_pipeline_config", None
+                        )
+                        is not None,
                     )
                     # Price the compiled program weights off the full model
                     # so admission charges them while the banks are resident.
@@ -5260,6 +5287,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )
@@ -5384,6 +5412,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             benchmark_trace=bool(kwargs.get("benchmark_trace", False)),
             benchmark_ane_sequence_length=int(
