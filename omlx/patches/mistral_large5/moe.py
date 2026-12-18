@@ -1,18 +1,51 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dense Clamped-ReLU2 FFN and Latent Shortcut MoE for Mistral Large 5."""
 
+from functools import partial
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.switch_layers import SwitchLinear, _gather_sort, _scatter_unsort
+from mlx_lm.models.switch_layers import (
+    QuantizedSwitchLinear,
+    SwitchLinear,
+    _scatter_unsort,
+)
 
+from ...custom_kernels.nax import is_nax_available
+from ...custom_kernels.quant_matmul import fast as quant_fast
+from ..m5_gather_qmm import sorted_gather_qmm_rows
+from ..moe_routes import sort_routes
 from .config import TextConfig
-from .kernels import clamped_relu2_fast, wide_read_rms_norm, wide_write
+from .kernels import clamped_relu2_fast, mxfp4_relu2, wide_read_rms_norm, wide_write
 
 
 def clamped_relu2(x: mx.array, clamp_scale: float) -> mx.array:
     """Apply Mistral Large 5 tanh-clamped squared ReLU activation."""
     return clamped_relu2_fast(x, clamp_scale)
+
+
+@partial(mx.compile, shapeless=True)
+def _route_scores(
+    logits: mx.array, bias: mx.array | None, sigmoid: bool, bias_on_logits: bool
+) -> tuple[mx.array, mx.array]:
+    logits = logits.astype(mx.float32)
+    scores = mx.sigmoid(logits) if sigmoid else mx.softmax(logits, axis=-1)
+    if bias is None:
+        return scores, -scores
+    keys = (logits if bias_on_logits else scores) + bias.astype(mx.float32)
+    return scores, -keys
+
+
+@partial(mx.compile, shapeless=True)
+def _scale_route_weights(weights: mx.array, scale: float, renorm: bool) -> mx.array:
+    if renorm:
+        weights = weights / mx.maximum(mx.sum(weights, axis=-1, keepdims=True), 1e-20)
+    return weights * scale
+
+
+@partial(mx.compile, shapeless=True)
+def _combine_experts(expert_outs: mx.array, scores: mx.array) -> mx.array:
+    return mx.sum(expert_outs * scores[..., None].astype(expert_outs.dtype), axis=-2)
 
 
 class ClampedReLU2FeedForward(nn.Module):
@@ -45,18 +78,73 @@ class SwitchClampedReLU2MLP(nn.Module):
         self.w1 = SwitchLinear(input_dims, hidden_dims, num_experts, bias=False)
         self.w2 = SwitchLinear(hidden_dims, input_dims, num_experts, bias=False)
 
-    def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
+    def __call__(
+        self,
+        x: mx.array,
+        indices: mx.array,
+        scores: mx.array | None = None,
+        weighted_sum: bool = False,
+    ) -> mx.array:
         x = mx.expand_dims(x, (-2, -3))
-        do_sort = indices.size >= 64
+        w = self.w1
+        fused = (
+            not self.training
+            and x.ndim == 5
+            and x.shape[0] == 1
+            and 1 <= x.shape[1] <= 6
+            and x.shape[2:] == (1, 1, 768)
+            and x.dtype == mx.bfloat16
+            and indices.shape == (*x.shape[:2], 10)
+            and type(w) is QuantizedSwitchLinear
+            and w.mode == "mxfp4"
+            and w.bits == 4
+            and w.group_size == 32
+            and w.weight.shape[1:] == (4096, 96)
+            and w.scales.shape == (w.weight.shape[0], 4096, 24)
+            and w.scales.dtype == mx.uint8
+            and w.weight.dtype == mx.uint32
+            and "bias" not in w
+            and mx.default_device() == mx.gpu
+            and is_nax_available()
+        )
+        do_sort = not fused and (indices.size >= 64 or indices.shape[-2] > 2)
         idx = indices
         inv_order = None
+        h = None
         if do_sort:
-            x, idx, inv_order = _gather_sort(x, indices)
-        h = clamped_relu2(self.w1(x, idx, sorted_indices=do_sort), self.clamp_scale)
+            x_tok, row_map, idx, inv_order = sort_routes(x, indices)
+            if type(w) is QuantizedSwitchLinear:
+                h = sorted_gather_qmm_rows(
+                    x_tok,
+                    row_map,
+                    w.weight,
+                    w.scales,
+                    w.get("biases"),
+                    idx,
+                    group_size=w.group_size,
+                    bits=w.bits,
+                    mode=w.mode,
+                )
+            x = x_tok[row_map]
+        if fused:
+            h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
+        else:
+            if h is None:
+                h = w(x, idx, sorted_indices=do_sort)
+            h = clamped_relu2(h, self.clamp_scale)
         y = self.w2(h, idx, sorted_indices=do_sort)
         if do_sort:
+            if (
+                weighted_sum
+                and y.dtype in (mx.bfloat16, mx.float16)
+                and indices.shape[-1] in quant_fast.moe_weighted_sum_top_ks()
+            ):
+                return quant_fast.moe_weighted_sum(y, inv_order, scores)
             y = _scatter_unsort(y, inv_order, indices.shape)
-        return y.squeeze(-2)
+        y = y.squeeze(-2)
+        if weighted_sum:
+            return _combine_experts(y, scores)
+        return y
 
 
 class WideResidualReadout(nn.Module):
@@ -150,32 +238,25 @@ class MistralLatentMoE(nn.Module):
         )
 
     def _route(self, router_input: mx.array) -> tuple[mx.array, mx.array]:
-        logits = self.gate(router_input).astype(mx.float32)
-        if self.scoring_func == "sigmoid":
-            scores = mx.sigmoid(logits)
-        else:
-            scores = mx.softmax(logits, axis=-1)
-
-        if self.router_biases is not None:
-            bias = self.router_biases.astype(mx.float32)
-            keys = (logits + bias) if self.router_bias_space == "logit" else (scores + bias)
-        else:
-            keys = scores
-
-        inds = mx.argpartition(-keys, kth=self.top_k - 1, axis=-1)[..., : self.top_k]
-        weights = mx.take_along_axis(scores, inds, axis=-1)
-        if self.norm_topk_prob:
-            denom = mx.sum(weights, axis=-1, keepdims=True)
-            weights = weights / mx.maximum(denom, 1e-20)
-        weights = weights * self.routed_scaling_factor
+        scores, neg_keys = _route_scores(
+            self.gate(router_input),
+            self.router_biases,
+            self.scoring_func == "sigmoid",
+            self.router_bias_space == "logit",
+        )
+        inds = mx.argpartition(neg_keys, kth=self.top_k - 1, axis=-1)[..., : self.top_k]
+        weights = _scale_route_weights(
+            mx.take_along_axis(scores, inds, axis=-1),
+            self.routed_scaling_factor,
+            self.norm_topk_prob,
+        )
         return inds, weights
 
     def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
         inds, weights = self._route(shortcut_input)
         routed_in = self.routed_expert_down_proj(shortcut_input)
-        expert_outs = self.switch_mlp(routed_in, inds)
-        routed_out = mx.sum(
-            expert_outs * weights[..., None].astype(expert_outs.dtype), axis=-2
+        routed_out = self.switch_mlp(
+            routed_in, inds, scores=weights, weighted_sum=True
         )
         routed_out = self.routed_expert_up_proj(self.routed_expert_norm(routed_out))
         shared_out = self.shared_experts(ffn_input)
