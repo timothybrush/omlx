@@ -541,11 +541,6 @@ def _patch_video_processor_bug():
        ProcessorMixin which passes ``video_processor`` as a kwarg. HF's
        own ProcessorMixin.__init__ rejects unexpected kwargs, so it is
        patched to silently drop ``video_processor``.
-
-    mlx-vlm's Qwen3-Omni processor needs its video processor: the modality
-    entry is restored while that processor initializes, because
-    ProcessorMixin derives its attribute list from the mapping. Other
-    processors still drop it.
     """
     global _video_processor_patched
     if _video_processor_patched:
@@ -576,7 +571,10 @@ def _patch_video_processor_bug():
             if video is None and "video_processor" in params:
                 index = params.index("video_processor")
                 video = args[index] if index < len(args) else None
-            keeps_video = type(self).__name__ == "Qwen3OmniMoeProcessor"
+            keeps_video = type(self).__name__ in (
+                "Qwen3OmniMoeProcessor",
+                "EmbeddingGemma2Processor",
+            )
             if keeps_video and video is not None and video_entry is not None:
                 mapping["video_processor"] = video_entry
                 try:
@@ -3276,14 +3274,6 @@ class VLMBatchedEngine(BaseEngine):
             raise asyncio.CancelledError
 
     def _inject_tool_calling(self, tokenizer) -> None:
-        """Inject tool calling attributes into VLM tokenizer.
-
-        mlx-vlm's TokenizerWrapper lacks tool calling support (has_tool_calling,
-        tool_parser, etc). We prefer mlx_vlm.tools.parsers which is a superset of
-        mlx_lm's — it recognises additional markers such as Gemma4's <|tool_call>
-        and loads the correct per-model parser.  Falls back to mlx_lm if the
-        mlx_vlm.tools.parsers package is not present.
-        """
         chat_template = getattr(tokenizer, "chat_template", None)
         if not chat_template:
             return
@@ -3304,7 +3294,6 @@ class VLMBatchedEngine(BaseEngine):
             logger.info("VLM tool calling enabled: parser=minimax_m3")
             return
 
-        # Prefer mlx_vlm.tools.parsers (superset; knows about Gemma4 etc.)
         try:
             from mlx_vlm.tools.registry import (
                 _infer_tool_parser,
@@ -3317,7 +3306,11 @@ class VLMBatchedEngine(BaseEngine):
             if tool_parser_type is None:
                 return
             try:
-                tool_module = load_tool_module(tool_parser_type)
+                # mlx-vlm: its mistral parser cuts tool names at the last hyphen.
+                if tool_parser_type == "mistral":
+                    tool_module = importlib.import_module("mlx_lm.tool_parsers.mistral")
+                else:
+                    tool_module = load_tool_module(tool_parser_type)
             except ImportError:
                 logger.warning(f"VLM tool parser module not found: {tool_parser_type}")
                 return
@@ -5396,7 +5389,7 @@ class VLMBatchedEngine(BaseEngine):
             **specprefill_kwargs,
         )
 
-        text = clean_special_tokens(output.output_text)
+        text = clean_special_tokens(output.output_text, self._tokenizer)
 
         return GenerationOutput(
             text=text,
@@ -5529,7 +5522,7 @@ class VLMBatchedEngine(BaseEngine):
         finished_normally = False
         try:
             async for output in engine.stream_outputs(request_id):
-                text = clean_special_tokens(output.output_text)
+                text = clean_special_tokens(output.output_text, self._tokenizer)
 
                 if output.finished:
                     finished_normally = True
@@ -6463,7 +6456,8 @@ class VLMBatchedEngine(BaseEngine):
                         _parse_block(
                             "".join(block_text),
                             final=finish_reason is not None,
-                        )
+                        ),
+                        tokenizer,
                     )
                     full_text += new_text
                     completion_tokens = int(result_tokens or emitted_tokens)
