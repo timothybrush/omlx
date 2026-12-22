@@ -140,6 +140,37 @@ def test_a_leave_peaks_at_one_packed_layer(monkeypatch, leavers):
     assert append_peak < 0.25 * bank
 
 
+def test_growing_packed_layers_leave_one_old_bank_in_the_pool(monkeypatch):
+    monkeypatch.setattr("omlx.turboquant_kv._EARLY_GROWTH_MIN_BYTES", 1)
+    layers = [
+        BatchAffine8KVCache.merge([_affine8_cache(4096, row) for row in range(2)])
+        for _ in range(4)
+    ]
+    bank = layers[0].nbytes
+    capacity = layers[0].keys.norms.shape[2]
+    while layers[0].keys.norms.shape[2] == capacity:
+        mx.clear_cache()
+        mx.eval(_append_zeros(mx.zeros((2, 1)), layers))
+    mx.synchronize()
+    assert mx.get_cache_memory() < 1.5 * bank
+
+
+def test_a_leave_without_a_prefix_cache_frees_the_row(scheduler):
+    batch = scheduler._create_batch_generator(SamplingParams())._generation_batch
+    batch.model = _append_zeros
+    batch.extend(_three_row_batch(_append_zeros, 4096, [1], steps=2))
+    batch.next()
+    mx.synchronize()
+    states = [state for layer in batch.prompt_cache for state in layer.state]
+    row_bytes = sum(part.nbytes for state in states for part in state) // 3
+    del states
+    before = mx.get_active_memory()
+    responses = batch.next()
+    mx.synchronize()
+    assert [r.finish_reason for r in responses] == [None, "length", None]
+    assert before - mx.get_active_memory() > 0.9 * row_bytes
+
+
 @pytest.mark.parametrize("leaver", [0, 1, 2])
 def test_a_row_leaving_a_packed_batch_changes_no_row(scheduler, leaver):
     def decode(steps):
