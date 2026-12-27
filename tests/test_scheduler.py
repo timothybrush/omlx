@@ -2509,6 +2509,23 @@ class TestSchedulerStatistics:
         expected = scheduler_module._QWEN4_WIDE_PREFILL_STEP if offload else 0
         assert scheduler._qwen4_wide_prefill_step == expected
 
+    @pytest.mark.parametrize("nax", [False, True])
+    def test_mistral_large5_wide_prefill_needs_tensor_units(
+        self, mock_model, mock_tokenizer, nax
+    ):
+        mock_model.config.model_type = "mistral_large5"
+        with patch("omlx.custom_kernels.nax.is_nax_available", return_value=nax):
+            scheduler = Scheduler(
+                model=mock_model,
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(prefill_step_size=2048),
+            )
+        expected = scheduler_module._MISTRAL5_WIDE_PREFILL_STEP if nax else 0
+        assert scheduler._qwen4_wide_prefill_step == expected
+        assert scheduler._prefill_step_size_for_progress(0, 100_000) == (
+            expected or 2048
+        )
+
     def test_offload_slots_released_for_a_lone_prefill_until_decode(
         self, mock_model, mock_tokenizer
     ):
@@ -4898,6 +4915,67 @@ class TestSchedulerArraysCacheBlockAlignment:
 
     def test_plain_kv_cache_is_not_arrays_cache(self):
         assert not Scheduler._cache_tree_has_arrays_cache(KVCache())
+
+    @pytest.mark.parametrize(
+        "offload,speed,nax,ram_gb,expected",
+        [
+            (True, True, True, 64, 8192),
+            (True, False, True, 64, 2048),
+            (True, True, False, 64, 2048),
+            (True, True, True, 48, 2048),
+        ],
+    )
+    def test_mistral_offload_prefill_aligns_cache_boundaries(
+        self, mock_tokenizer, tmp_path, offload, speed, nax, ram_gb, expected
+    ):
+        with (
+            patch("omlx.settings.get_system_memory", return_value=ram_gb * 1024**3),
+            patch("omlx.custom_kernels.nax.is_nax_available", return_value=nax),
+        ):
+            scheduler = Scheduler(
+                model=self._hybrid_model("mistral_large5"),
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(
+                    paged_ssd_cache_dir=str(tmp_path),
+                    moe_offload_active=offload,
+                    prefill_speed_priority=speed,
+                ),
+            )
+        try:
+            assert scheduler._prefill_step_size_for_progress(0, 14790) == expected
+            assert scheduler.config.paged_cache_block_size == expected
+            if speed:
+                assert scheduler._admission_charge_tokens(32768) == expected
+                scheduler.config.prefill_speed_priority = False
+                scheduler._prefill_speed_priority = False
+                assert scheduler._prefill_step_size_for_progress(0, 14790) == 2048
+                assert scheduler.config.paged_cache_block_size == expected
+        finally:
+            scheduler.shutdown()
+
+    @pytest.mark.parametrize("paged,expected", [(False, 8192), (True, 2048)])
+    def test_mistral_live_speed_priority_respects_existing_blocks(
+        self, mock_tokenizer, tmp_path, paged, expected
+    ):
+        with (
+            patch("omlx.settings.get_system_memory", return_value=64 * 1024**3),
+            patch("omlx.custom_kernels.nax.is_nax_available", return_value=True),
+        ):
+            scheduler = Scheduler(
+                model=self._hybrid_model("mistral_large5"),
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(
+                    paged_ssd_cache_dir=str(tmp_path) if paged else None,
+                    moe_offload_active=True,
+                ),
+            )
+        try:
+            scheduler.config.prefill_speed_priority = True
+            scheduler._prefill_speed_priority = True
+            assert scheduler._prefill_step_size_for_progress(0, 14790) == expected
+            assert scheduler._admission_charge_tokens(32768) == expected
+        finally:
+            scheduler.shutdown()
 
     @staticmethod
     def _hybrid_model(model_type="qwen3_5_moe"):
@@ -7646,12 +7724,12 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {"gemma-req"}
         assert outputs[-1].finished is True
-        assert outputs[-1].output_text == "<think>\nreasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>answer"
 
         full_stream = "".join(output.new_text for output in outputs)
         assert "<|channel>" not in full_stream
         assert "<channel|>" not in full_stream
-        assert full_stream == "<think>\nreasoning</think>\nanswer"
+        assert full_stream == "<think>reasoning</think>answer"
 
     def test_gemma4_session_reports_one_logprob_per_token(self, mock_model):
         mock_model.config.model_type = "gemma4"
@@ -7744,9 +7822,9 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {request.request_id}
         assert "".join(output.new_text for output in outputs) == (
-            "<think>reasoning</think>\nanswer"
+            "<think>reasoning</think>answer"
         )
-        assert outputs[-1].output_text == "<think>reasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>answer"
 
         disabled = Request(
             request_id="gemma-thinking-disabled",
