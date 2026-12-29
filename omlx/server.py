@@ -337,7 +337,6 @@ class ServerState:
     engine_pool: Optional[EnginePool] = None
     default_model: Optional[str] = None
     mcp_manager: Optional[object] = None
-    mcp_executor: Optional[object] = None
     sampling: SamplingDefaults = field(default_factory=SamplingDefaults)
     api_key: Optional[str] = None
     # Bind address snapshot for security checks. Unlike GlobalSettings.server.host,
@@ -2639,8 +2638,17 @@ def get_max_context_window(model_id: str | None = None) -> int | None:
     its memory budget, and a longer prompt should get the standard context
     overflow error here rather than a failure inside Splash.
     """
-    limit = _configured_max_context_window(model_id)
     pool = _server_state.engine_pool
+    settings = _server_state.global_settings
+    if (
+        model_id
+        and pool is not None
+        and settings is not None
+        and settings.model.model_fallback
+        and pool.get_entry(resolve_model_id(model_id)) is None
+    ):
+        model_id = _server_state.default_model or model_id
+    limit = _configured_max_context_window(model_id)
     if not model_id or pool is None:
         return limit
     entry = pool.get_entry(resolve_model_id(model_id))
@@ -8388,7 +8396,7 @@ async def stream_anthropic_messages(
 
     # 6. Send message_delta with stop_reason and actual token counts
     stop_reason = map_finish_reason_to_stop_reason(
-        output.finish_reason if output else "stop", bool(tool_calls)
+        last_output.finish_reason if last_output else "stop", bool(tool_calls)
     )
     # Use actual token counts from the last output
     actual_input_tokens = last_output.prompt_tokens if last_output else 0
@@ -10673,13 +10681,11 @@ async def delete_response(
 async def init_mcp(config_path: str):
     """Initialize MCP manager from config file."""
     try:
-        from omlx.mcp import MCPClientManager, ToolExecutor, load_mcp_config
+        from omlx.mcp import MCPClientManager, load_mcp_config
 
         config = load_mcp_config(config_path)
         _server_state.mcp_manager = MCPClientManager(config)
         await _server_state.mcp_manager.start()
-
-        _server_state.mcp_executor = ToolExecutor(_server_state.mcp_manager)
 
         logger.info(
             f"MCP initialized with {len(_server_state.mcp_manager.get_all_tools())} tools"
