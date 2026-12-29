@@ -6388,7 +6388,12 @@ def _grammar_tool_markers(engine, tools, reasoning_parser) -> tuple[str, str] | 
 
 
 def _compile_with_structural_tag(
-    compiler, fmt: dict, reasoning_parser: str, chat_template_kwargs: dict | None
+    compiler,
+    fmt: dict,
+    reasoning_parser: str,
+    chat_template_kwargs: dict | None,
+    *,
+    tools=None,
 ):
     """Compile a grammar wrapped in an xgrammar builtin structural tag.
 
@@ -6416,7 +6421,11 @@ def _compile_with_structural_tag(
         )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
-            compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
+            compiler,
+            fmt,
+            ct_kwargs,
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+            tools=tools,
         )
     if reasoning_parser == "mistral_large5":
         return compile_mistral5_grammar(
@@ -6615,6 +6624,7 @@ def _compile_grammar_for_request(
                 fmt,
                 reasoning_parser,
                 chat_template_kwargs,
+                tools=tools,
             )
         return _compile_bare_grammar(compiler, fmt)
     except Exception as e:
@@ -9464,7 +9474,7 @@ async def create_response(
                         response_format=rf,
                         chat_template_kwargs=merged_ct_kwargs or None,
                         reasoning_parser=reasoning_parser,
-                        tools=tools_for_template,
+                        tools=callable_tools or tools_for_template,
                     )
                     if compiled_grammar is None:
                         response_format_warning = _response_format_warning_header(rf)
@@ -10330,10 +10340,6 @@ async def stream_responses_api(
         tool_failure,
         finish_reason=last_output.finish_reason if last_output else "stop",
     )
-    if recovered_content:
-        # The parser strips the prose before the marker, so rebuild the final
-        # text from the raw answer to match the streamed deltas.
-        cleaned_text = clean_special_tokens(regular_content, engine.tokenizer)
     if not tool_calls and not tool_failure:
         for ev in _emit_reasoning_delta(recovered_thinking):
             yield ev
