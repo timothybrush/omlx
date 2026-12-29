@@ -39,6 +39,7 @@ from .engine.decision import DecisionEngine
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
 from .engine.splash import (
+    EXPERT_STREAM_FAMILIES,
     EXTERNAL_ENGINES,
     SplashEngine,
     SplashOptions,
@@ -75,6 +76,7 @@ from .exceptions import (
 )
 from .lora_adapters import adapter_info
 from .model_discovery import (
+    REALTIME_VOICE_MODEL_TYPES,
     SKIP_VISION_ENCODER_MODEL_TYPES,
     VLM_NATIVE_TEXT_MODEL_TYPES,
     detect_model_type,
@@ -1605,7 +1607,9 @@ class EnginePool:
         if (
             entry is None
             or manager is None
-            or entry.engine_type != "batched"
+            or entry.engine_type not in ("batched", "vlm")
+            or self._entry_is_diffusion_model(entry)
+            or entry.config_model_type in REALTIME_VOICE_MODEL_TYPES
             or entry.model_format == "gguf"
             or self._distributed_deployment_for_entry(entry) is not None
         ):
@@ -2653,12 +2657,20 @@ class EnginePool:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
         kv_format = target.kv_format_for(integrations.splash_kv_format)
-        if requested_context and budget < splash_memory_estimate(
-            entry.model_path,
-            target.draft_path,
-            requested_context,
-            kv_format,
-            target.binary.version,
+        splash_decides = (
+            target.family in EXPERT_STREAM_FAMILIES and settings.logging.save_to_disk
+        )
+        if (
+            requested_context
+            and not splash_decides
+            and budget
+            < splash_memory_estimate(
+                entry.model_path,
+                target.draft_path,
+                requested_context,
+                kv_format,
+                target.binary.version,
+            )
         ):
             # The budget cannot hold the explicit limit (the room under the
             # memory limit shrank, or splash_max_memory_gb is small), and
@@ -2769,10 +2781,12 @@ class EnginePool:
                 f"Model '{model_id}' loaded without a usable tokenizer.",
             )
 
-    def _raise_if_lora_adapter_failed(
+    def _sync_shared_adapters(
         self, model_id: str, engine: BatchedEngine, runtime_settings: object | None
     ) -> None:
-        settings = runtime_settings or self._settings_manager.get_settings(model_id)
+        base = self._settings_manager.get_settings(model_id)
+        engine.lora_default = base.lora_adapter or None
+        settings = runtime_settings or base
         reason = engine.lora_errors.get(settings.lora_adapter)
         if reason:
             raise ModelUnavailableError(
@@ -3041,7 +3055,7 @@ class EnginePool:
             return None
         self._validate_llm_engine_ready(model_id, entry.engine)
         if lora_adapters:
-            self._raise_if_lora_adapter_failed(model_id, entry.engine, runtime_settings)
+            self._sync_shared_adapters(model_id, entry.engine, runtime_settings)
         if entry.runtime_settings_signature is None:
             entry.runtime_settings_signature = expected
         entry.last_access = time.time()
@@ -3186,7 +3200,7 @@ class EnginePool:
                 elif entry.engine is not None:
                     self._validate_llm_engine_ready(model_id, entry.engine)
                     if lora_adapters:
-                        self._raise_if_lora_adapter_failed(
+                        self._sync_shared_adapters(
                             model_id, entry.engine, runtime_settings
                         )
                     if draft and not attached:
@@ -3448,7 +3462,7 @@ class EnginePool:
                 loaded.runtime_settings_signature = expected_signature
             self._validate_llm_engine_ready(model_id, loaded.engine)
             if lora_adapters:
-                self._raise_if_lora_adapter_failed(
+                self._sync_shared_adapters(
                     model_id, loaded.engine, runtime_settings
                 )
             if _lease:
@@ -4768,6 +4782,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
                 elif entry.engine_type == "audio_stt":
                     engine = STTEngine(model_name=entry.model_path)
@@ -4786,12 +4801,6 @@ class EnginePool:
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
                         lora_adapters=lora_adapters,
-                        lora_default=(
-                            self._settings_manager.get_settings(model_id).lora_adapter
-                            or None
-                            if lora_adapters
-                            else None
-                        ),
                     )
 
             if isinstance(engine, SplashEngine):
@@ -4846,6 +4855,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
                     try:
                         await self._start_engine(engine)
@@ -4884,6 +4894,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
                     try:
                         await self._start_engine(engine)
