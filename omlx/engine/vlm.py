@@ -2843,6 +2843,18 @@ class VLMBatchedEngine(BaseEngine):
         )
         scheduler_config.moe_offload_active = bool(moe_offload_wrapped)
 
+        packs_own_kv = (
+            self.model_type == "mistral_large5"
+            and getattr(self._model_settings, "turboquant_kv_enabled", False)
+            and self._model_settings.turboquant_kv_scheme == "affine8"
+        )
+        if packs_own_kv:
+            self._vlm_model.language_model.configure_kv_affine8(True)
+            logger.info(
+                "KV cache compression enabled for Mistral Large 5: "
+                "sparse-attention K/V cached as 8-bit rows"
+            )
+
         engine_config = EngineConfig(
             model_name=self._model_name,
             scheduler_config=scheduler_config,
@@ -2892,7 +2904,7 @@ class VLMBatchedEngine(BaseEngine):
                     "composite latent/indexer cache; using the native cache layout"
                 )
                 tq_enabled = False
-            if tq_enabled:
+            if tq_enabled and not packs_own_kv:
                 from ..patches.turboquant_attention import (
                     apply_turboquant_attention_patch,
                 )
@@ -4095,6 +4107,20 @@ class VLMBatchedEngine(BaseEngine):
         """
         model = self._vlm_model
         model_type = self.model_type or ""
+        if model_type == "mistral_large5":
+            image_sizes = extra_model_inputs["image_sizes"]
+            features = list(cached_per_image)
+            for i, cached in enumerate(cached_per_image):
+                if cached is None:
+                    [features[i]] = model.encode_images(
+                        pixel_values[i : i + 1], image_sizes[i : i + 1]
+                    )
+                    self._vision_cache.put(per_hashes[i], self._model_name, features[i])
+            combined = mx.concatenate(features, axis=0)
+            if self._vision_features_match_image_tokens(combined, image_token_count):
+                return combined
+            return None
+
         grid_thw = extra_model_inputs.get("image_grid_thw")
         if (
             model_type not in _PER_IMAGE_VISION_MODELS

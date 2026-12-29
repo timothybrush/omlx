@@ -878,6 +878,7 @@ class OffloadSwitchGLU(nn.Module):
         reads = moe_verify_gather.pending_reads.get()
         if (
             reads is not None
+            and self._verify_dtype is not None
             and x.dtype == self._verify_dtype
             and not c.warm
             and not do_sort
@@ -1057,23 +1058,22 @@ class OffloadSwitchGLU(nn.Module):
         if error:
             raise OSError(error, os.strerror(error))
 
-    def _gather_slots(self, x, slots):
+    def _project_rows(self, name, inputs, slots, per_row, order):
         c = self.cache
+        group, bits, _ = c.qparams[name]
+        return moe_verify_gather.gather_arrays(
+            *c.resident[name], group, bits, inputs, slots, per_row, order
+        )
+
+    def _gather_slots(self, x, slots):
         flat = slots.reshape(-1)
         order = moe_verify_gather.pair_order(flat)
-
-        def project(name, inputs, per_row):
-            group, bits, _ = c.qparams[name]
-            return moe_verify_gather.gather_arrays(
-                *c.resident[name], group, bits, inputs, flat, per_row, order
-            )
-
         rows = x.reshape(-1, x.shape[-1])
-        up = project("up_proj", rows, slots.shape[-1])
-        gate = project("gate_proj", rows, slots.shape[-1])
-        return project("down_proj", self.activation(up, gate), 1).reshape(
-            *slots.shape, -1
-        )
+        top_k = slots.shape[-1]
+        up = self._project_rows("up_proj", rows, flat, top_k, order)
+        gate = self._project_rows("gate_proj", rows, flat, top_k, order)
+        out = self._project_rows("down_proj", self.activation(up, gate), flat, 1, order)
+        return out.reshape(*slots.shape, -1)
 
     def _masked_gather(self, x, indices, slots):
         c = self.cache
@@ -1096,6 +1096,10 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         self.cache = ExpertCache(mlp, capacity, disk, floor, projs=("w1", "w2"))
         self.clamp_scale = mlp.clamp_scale
         self._overlap = True
+        dtype = mlp.w1["scales"].dtype
+        self._grouped_rows = all(
+            moe_verify_gather.supported(mlp[name], dtype) for name in ("w1", "w2")
+        )
 
     def can_overlap(self, shape, top_k):
         """Check that the entire decode or verify block fits in resident slots."""
@@ -1163,6 +1167,20 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
 
     def _glu(self, x, slots, do_sort=False):
         w, scales, _ = self.cache.resident["w1"]
+        if (
+            not do_sort
+            and self._grouped_rows
+            and x.dtype == scales.dtype
+            and 1 < x.shape[0] * x.shape[1] <= moe_verify_gather.MAX_ROWS
+            and mx.default_device() == mx.gpu
+        ):
+            flat = slots.reshape(-1)
+            order = moe_verify_gather.pair_order(flat)
+            rows = x.reshape(-1, x.shape[-1])
+            h = self._project_rows("w1", rows, flat, slots.shape[-1], order)
+            h = clamped_relu2(h, self.clamp_scale)
+            out = self._project_rows("w2", h, flat, 1, order)
+            return out.reshape(*slots.shape, 1, -1)
         if not do_sort and _can_fuse_relu2(
             x, slots, w, scales, self.cache.qparams["w1"]
         ):
@@ -1431,7 +1449,19 @@ def apply_moe_expert_offload(
         return 0
 
     staging_sizes = Counter()
+    trellis = trellis_offload.is_trellis(config)
     if kind == "mistral_large5":
+        lm = model.language_model
+        for layer in lm.model.layers:
+            if isinstance(layer.self_attn, MistralGDPAttention):
+                layer.self_attn.offloaded_prefill = True
+        if mtp_resident:
+            # mlx: async_eval is illegal inside the captured verify graph.
+            lm._omlx_mtp_row_exact_verify = True
+            lm._omlx_mtp_max_verify_rows = MAX_VERIFY_ROWS
+            lm._omlx_mtp_depth = min(lm._omlx_mtp_depth, MAX_VERIFY_ROWS - 1)
+            lm._omlx_mtp_greedy_coarse = True
+    if kind == "mistral_large5" and not trellis:
         count, layout = mistral_expert_layout(config, store)
         capacity = min(count, max(minimum, round(count * resident_fraction)))
         capacities = _mistral_capacities(layout, count, capacity, minimum)
@@ -1446,20 +1476,11 @@ def apply_moe_expert_offload(
                     plan.nbytes for _, _, plan in mlp.switch_mlp.cache._plans(0)
                 )
         _configure_staging(store, staging_sizes)
-        lm = model.language_model
-        if mtp_resident:
-            lm._omlx_mtp_row_exact_verify = True
-            lm._omlx_mtp_max_verify_rows = MAX_VERIFY_ROWS
-            lm._omlx_mtp_depth = min(lm._omlx_mtp_depth, MAX_VERIFY_ROWS - 1)
-            lm._omlx_mtp_greedy_coarse = True
-        for layer in lm.model.layers:
-            if isinstance(layer.self_attn, MistralGDPAttention):
-                layer.self_attn.offloaded_prefill = True
         return len(layout)
 
     layout = {}
     wrapped = 0
-    if trellis_offload.is_trellis(config):
+    if trellis:
         count, layout = oqh_switch_layout(config, store)
         capacity = min(count, max(minimum, round(count * resident_fraction)))
         modules = dict(model.named_modules())
@@ -1612,9 +1633,9 @@ def estimate_offload_admission_bytes(
                 return full_size
             if kind == "mistral_large5" or trellis_offload.is_trellis(config):
                 inspect = (
-                    mistral_expert_layout
-                    if kind == "mistral_large5"
-                    else oqh_switch_layout
+                    oqh_switch_layout
+                    if trellis_offload.is_trellis(config)
+                    else mistral_expert_layout
                 )
                 store = CheckpointExpertStore(model_dir)
                 count, layout = inspect(config, store)
