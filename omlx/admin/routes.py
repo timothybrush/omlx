@@ -579,6 +579,8 @@ class ModelSettingsRequest(BaseModel):
     skip_vision_encoder: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+    embedding_query_prompt: str | None = None
+    embedding_document_prompt: str | None = None
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -2977,10 +2979,10 @@ async def unload_model(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is None:
-        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
     if entry.is_loading:
         raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
+    if entry.engine is None:
+        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
 
     unloaded = await engine_pool.request_unload(model_id, reason="manual admin unload")
     if not unloaded:
@@ -3864,6 +3866,12 @@ async def update_model_settings(
     if "embedding_audio_max_seconds" in sent:
         current_settings.embedding_audio_max_seconds = (
             request.embedding_audio_max_seconds
+        )
+    if "embedding_query_prompt" in sent:
+        current_settings.embedding_query_prompt = request.embedding_query_prompt or None
+    if "embedding_document_prompt" in sent:
+        current_settings.embedding_document_prompt = (
+            request.embedding_document_prompt or None
         )
 
     if is_diffusion_model:
