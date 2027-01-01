@@ -119,7 +119,7 @@ from .api.embedding_utils import (
 from .api.grammar import (
     JSON_CONTAINER_SCHEMA,
     compile_mistral5_grammar,
-    compile_qwen4_grammar,
+    compile_prefilled_think_grammar,
     with_search_patterns,
     with_tool_call_alternative,
 )
@@ -5745,6 +5745,14 @@ async def create_chat_completion(
             )
             if json_instruction:
                 messages = _inject_json_instruction(messages, json_instruction)
+            elif "response_format" not in merged_ct_kwargs:
+                template_rf = _template_response_format(
+                    engine,
+                    structured_outputs=structured_outputs,
+                    response_format=response_format,
+                )
+                if template_rf is not None:
+                    merged_ct_kwargs["response_format"] = template_rf
 
         # Resolve template defaults before preparing the prompt for reuse.
         _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
@@ -6356,6 +6364,23 @@ def _json_instruction_for_request(
     return build_json_system_prompt(response_format, tools_available=bool(tools))
 
 
+def _template_response_format(
+    engine: BaseEngine,
+    *,
+    structured_outputs=None,
+    response_format=None,
+) -> dict | None:
+    if getattr(engine, "model_type", None) not in MUSE_GLIMMER_MODEL_TYPES:
+        return None
+    fmt = _build_format_element(structured_outputs, response_format)
+    if fmt is None or fmt.get("type") != "json_schema":
+        return None
+    schema = fmt.get("json_schema")
+    if not isinstance(schema, dict) or not schema:
+        return None
+    return {"type": "json_schema", "json_schema": {"schema": schema}}
+
+
 def _patch_output_format(tag_dict: dict, user_grammar: dict) -> bool:
     """Replace the output ``any_text`` slot in a builtin structural tag.
 
@@ -6479,6 +6504,7 @@ _TEMPLATE_GRAMMAR_PARSERS = {
         ("minimax_m3", "minimax_m3 minimax_m3_vl"),
         ("kimi", "kimi_k25"),
         ("gemma_4", "gemma4 gemma4_text gemma4_unified"),
+        ("hy_v4", "hy_v4_vl hy_v4_flash"),
     )
     for model_type in model_types.split()
 }
@@ -6539,7 +6565,7 @@ def _compile_with_structural_tag(
     if reasoning_parser == "qwen4":
         template_kwargs = dict(ct_kwargs)
         _apply_qwen4_moe_reasoning_mode("qwen4_moe", template_kwargs)
-        return compile_qwen4_grammar(
+        return compile_prefilled_think_grammar(
             compiler,
             fmt,
             thinking=(
@@ -6547,6 +6573,15 @@ def _compile_with_structural_tag(
                 and template_kwargs.get("reasoning_effort") != "off"
             ),
             max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+        )
+    if reasoning_parser == "hy_v4":
+        return compile_prefilled_think_grammar(
+            compiler,
+            fmt,
+            thinking=True,
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+            open_tag="<think:opensource>",
+            close_tag="</think:opensource>",
         )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
@@ -9662,6 +9697,13 @@ async def create_response(
                     )
                     if json_instruction:
                         messages = _inject_json_instruction(messages, json_instruction)
+                    elif "response_format" not in merged_ct_kwargs:
+                        template_rf = _template_response_format(
+                            engine,
+                            response_format=rf,
+                        )
+                        if template_rf is not None:
+                            merged_ct_kwargs["response_format"] = template_rf
             else:
                 compiled_grammar = None
 
