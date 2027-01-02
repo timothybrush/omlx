@@ -248,6 +248,7 @@ from .engine_pool import (
     CLAUDE_DESKTOP_TIER_FAMILY,
     EnginePool,
     build_claude_tier_aliases,
+    client_disconnect_waiter,
 )
 from .exceptions import (
     DecodeMemoryExceededError,
@@ -1567,7 +1568,17 @@ class ClientDisconnectTrackingMiddleware:
                 )
                 signal.disconnect()
 
-        await self.app(scope, tracked_receive, tracked_send)
+        async def wait_for_disconnect():
+            while (await tracked_receive())["type"] != "http.disconnect":
+                pass
+
+        token = client_disconnect_waiter.set(
+            (asyncio.current_task(), wait_for_disconnect)
+        )
+        try:
+            await self.app(scope, tracked_receive, tracked_send)
+        finally:
+            client_disconnect_waiter.reset(token)
 
 
 # Keep this outside response middleware so every consumer of ASGI ``receive``
@@ -9500,6 +9511,35 @@ def _store_response_state(
     _server_state.responses_store.put(public_response["id"], record)
 
 
+def _reject_responses_file_parts(request: ResponsesRequest) -> None:
+    items = request.input if isinstance(request.input, list) else []
+    for i, item in enumerate(items):
+        content = item.content
+        if not isinstance(content, list):
+            continue
+        for j, part in enumerate(content):
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            field = f"input[{i}].content[{j}]"
+            if part_type in ("input_file", "file"):
+                raise InvalidRequestError(
+                    f"Invalid content part in '{field}': file parts are not "
+                    "supported by /v1/responses; send a 'file' part with inline "
+                    "file_data to /v1/chat/completions",
+                    field=field,
+                )
+            if part_type == "input_image" and not (
+                part.get("image_url") or part.get("url")
+            ):
+                raise InvalidRequestError(
+                    f"Invalid content part in '{field}': image parts must "
+                    "include a base64 data URI in 'image_url'; file references "
+                    "are not supported by /v1/responses",
+                    field=field,
+                )
+
+
 @app.post("/v1/responses")
 async def create_response(
     request: ResponsesRequest,
@@ -9513,6 +9553,8 @@ async def create_response(
             status_code=503,
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
+
+    _reject_responses_file_parts(request)
 
     logger.debug(
         f"Responses API request: model={request.model}, stream={request.stream}"
