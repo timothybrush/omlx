@@ -93,6 +93,7 @@ from ..model_profiles import (
 )
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    QWEN4_MOE_MODEL_TYPES,
     InitialSettingsResult,
     ModelSettings,
     ModelSettingsManager,
@@ -1181,6 +1182,11 @@ def _is_dflash_draft_model(model_info: dict) -> bool:
     return is_dflash_draft_config(config)
 
 
+def _vision_weight_size(model_info: dict) -> int:
+    text_only_size = model_info.get("text_only_size")
+    return model_info["estimated_size"] - text_only_size if text_only_size else 0
+
+
 def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list[dict]:
     """Each external engine and whether it can serve this model."""
     engine_type = model_info.get("engine_type")
@@ -1223,6 +1229,7 @@ def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list
             "reason": reason,
             # The draft the engine needs that a download provides.
             "draft_repo": draft_repo,
+            "vision_encoder_bytes": _vision_weight_size(model_info),
         }
         for engine_id, label in EXTERNAL_ENGINES.items()
     ] + engines
@@ -2547,7 +2554,7 @@ _OMLX_THINKING_TOGGLE_TYPES = ("deepseek_v4", "minimax_m3")
 def reasoning_levels(model_info: dict) -> list[str]:
     """Return the chat reasoning slider stops, or [] when the model has none."""
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
-    if model_type == "qwen4_moe":
+    if model_type in QWEN4_MOE_MODEL_TYPES:
         return ["off", "low", "high", "xhigh"]
     if model_type in ("mistral_large5", "nemochonk"):
         return ["low", "high", "max"]
@@ -2788,13 +2795,9 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                     model_id,
                     exc_info=True,
                 )
-        text_only_size = model_info.get("text_only_size") or 0
         vision_encoder_bytes = 0
-        if (
-            text_only_size
-            and model_info.get("config_model_type") in SKIP_VISION_ENCODER_MODEL_TYPES
-        ):
-            vision_encoder_bytes = model_info["estimated_size"] - text_only_size
+        if model_info.get("config_model_type") in SKIP_VISION_ENCODER_MODEL_TYPES:
+            vision_encoder_bytes = _vision_weight_size(model_info)
 
         model_data = {
             "id": model_id,

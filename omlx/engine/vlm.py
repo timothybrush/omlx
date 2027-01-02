@@ -55,6 +55,7 @@ from ..lora_adapters import AdapterSwitch, apply_adapter, apply_adapter_set
 from ..model_discovery import SKIP_VISION_ENCODER_MODEL_TYPES
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
+    QWEN4_MOE_MODEL_TYPES,
     a8_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
@@ -82,6 +83,7 @@ from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
 from ..patches.muse_spark import model as muse_spark_model
 from ..patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
+from ..patches.trusted_remote_code import remote_code_trust
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
 from ..reasoning_effort import (
@@ -425,7 +427,7 @@ def _apply_qwen4_moe_reasoning_mode(
     model_type: str | None,
     template_kwargs: dict[str, Any],
 ) -> None:
-    if model_type != "qwen4_moe":
+    if model_type not in QWEN4_MOE_MODEL_TYPES:
         return
     effort = template_kwargs.get("reasoning_effort")
     if not isinstance(effort, str):
@@ -1896,11 +1898,9 @@ def wire_moe_offload_slot_hooks(scheduler, model) -> bool:
 
 
 _MEDIA_TOKEN = re.compile(r"\W.*(?:image|img|video|audio|vision).*\W", re.IGNORECASE)
-_KEEPS_LITERAL_MEDIA_TOKENS = INKLING2_MODEL_TYPES | {
-    "deepseek_v41",
-    "qwen4_moe",
-    "unlimited-ocr",
-}
+_KEEPS_LITERAL_MEDIA_TOKENS = (
+    INKLING2_MODEL_TYPES | QWEN4_MOE_MODEL_TYPES | {"deepseek_v41", "unlimited-ocr"}
+)
 
 
 def _literal_media_token_pattern(
@@ -2279,6 +2279,7 @@ class VLMBatchedEngine(BaseEngine):
         # while ensuring no concurrent Metal operations. See issue #85.
         from ..engine_core import get_mlx_executor
 
+        @remote_code_trust(self._trust_remote_code)
         def _load_vlm_sync():
             _patch_video_processor_bug()
             apply_pixtral_torch_free_patch()
@@ -2393,7 +2394,12 @@ class VLMBatchedEngine(BaseEngine):
                 if model_type == "bailing_moe_v3_vl":
                     from ..patches.bailing_moe_v3_vl import vlm as ling_vl
 
-                    return ling_vl.load(self._model_name)
+                    return ling_vl.load(
+                        self._model_name,
+                        lazy=getattr(
+                            self._model_settings, "moe_expert_offload_enabled", False
+                        ),
+                    )
                 if model_type == "muse_spark":
                     return muse_spark_model.load(
                         self._model_name,
@@ -2442,7 +2448,7 @@ class VLMBatchedEngine(BaseEngine):
         self._vlm_model, self._processor = await loop.run_in_executor(
             get_mlx_executor(), _load_vlm_sync
         )
-        if self.model_type == "qwen4_moe":
+        if self.model_type in QWEN4_MOE_MODEL_TYPES:
             install_segment_chat(self._processor)
 
         from ..models.vlm import restore_bonsai_quantized_modules
